@@ -1,6 +1,6 @@
 """
 Telegram Media Downloader Bot
-Instagram, YouTube, TikTok, Snapchat, Pinterest'dan video/rasm yuklab beruvchi bot.
+Instagram, YouTube, TikTok, Snapchat, Pinterest'dan video/rasm/audio yuklab beruvchi bot.
 
 Ishga tushirish:
     pip install -r requirements.txt
@@ -13,6 +13,7 @@ import logging
 import os
 import re
 import time
+import urllib.parse
 import uuid
 from pathlib import Path
 
@@ -20,7 +21,13 @@ from aiogram import Bot, Dispatcher, F
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
 from aiogram.filters import Command, CommandStart
-from aiogram.types import FSInputFile, Message
+from aiogram.types import (
+    CallbackQuery,
+    FSInputFile,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    Message,
+)
 from dotenv import load_dotenv
 import yt_dlp
 
@@ -39,6 +46,7 @@ DOWNLOAD_DIR.mkdir(exist_ok=True)
 MAX_FILE_SIZE = 50 * 1024 * 1024        # Telegram Bot API limiti ~50MB
 MAX_CONCURRENT_DOWNLOADS = 3             # bir vaqtda nechta yuklash borsin (tezlik/barqarorlik balansi)
 DOWNLOAD_TIMEOUT = 90                    # sekund
+PENDING_TTL = 15 * 60                    # link tanlovi necha soniya "eslab qolinadi"
 
 logging.basicConfig(
     level=logging.INFO,
@@ -51,6 +59,10 @@ dp = Dispatcher()
 
 # Bir vaqtda ortiqcha yuklashlarni cheklab, botni tez va barqaror ushlab turadi
 download_semaphore = asyncio.Semaphore(MAX_CONCURRENT_DOWNLOADS)
+
+# Callback tugmalar uchun URL'larni vaqtincha saqlash (callback_data uzunligi cheklangani sabab)
+# {short_id: (url, timestamp)}
+pending_urls: dict[str, tuple[str, float]] = {}
 
 # ---------------------------------------------------------------------------
 # Platformalarni aniqlash
@@ -77,10 +89,17 @@ def extract_url(text: str) -> str | None:
     return match.group(0) if match else None
 
 
+def _cleanup_pending() -> None:
+    now = time.time()
+    expired = [k for k, (_, ts) in pending_urls.items() if now - ts > PENDING_TTL]
+    for k in expired:
+        pending_urls.pop(k, None)
+
+
 # ---------------------------------------------------------------------------
 # yt-dlp bilan yuklab olish (bloklovchi kod — executor'da ishlaydi)
 # ---------------------------------------------------------------------------
-def _blocking_download(url: str, out_template: str) -> str:
+def _blocking_download_video(url: str, out_template: str) -> str:
     ydl_opts = {
         "outtmpl": out_template,
         "format": "best[filesize<50M]/best",
@@ -98,13 +117,39 @@ def _blocking_download(url: str, out_template: str) -> str:
         return ydl.prepare_filename(info)
 
 
-async def download_media(url: str) -> Path:
+def _blocking_download_audio(url: str, out_template: str) -> tuple[str, dict]:
+    """Videodan faqat ovoz qismini (MP3) ajratib oladi. ffmpeg talab qilinadi."""
+    ydl_opts = {
+        "outtmpl": out_template,
+        "format": "bestaudio/best",
+        "noplaylist": True,
+        "quiet": True,
+        "no_warnings": True,
+        "retries": 3,
+        "socket_timeout": 30,
+        "postprocessors": [
+            {
+                "key": "FFmpegExtractAudio",
+                "preferredcodec": "mp3",
+                "preferredquality": "192",
+            }
+        ],
+    }
+    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+        info = ydl.extract_info(url, download=True)
+        filename = ydl.prepare_filename(info)
+        # Postprocessor kengaytmani .mp3 ga o'zgartiradi
+        filename = str(Path(filename).with_suffix(".mp3"))
+        return filename, info
+
+
+async def download_video(url: str) -> Path:
     loop = asyncio.get_running_loop()
     uid = uuid.uuid4().hex[:10]
     out_template = str(DOWNLOAD_DIR / f"{uid}.%(ext)s")
 
     filename_str = await asyncio.wait_for(
-        loop.run_in_executor(None, _blocking_download, url, out_template),
+        loop.run_in_executor(None, _blocking_download_video, url, out_template),
         timeout=DOWNLOAD_TIMEOUT,
     )
     file_path = Path(filename_str)
@@ -119,6 +164,37 @@ async def download_media(url: str) -> Path:
     return file_path
 
 
+async def download_audio(url: str) -> tuple[Path, dict]:
+    loop = asyncio.get_running_loop()
+    uid = uuid.uuid4().hex[:10]
+    out_template = str(DOWNLOAD_DIR / f"{uid}.%(ext)s")
+
+    filename_str, info = await asyncio.wait_for(
+        loop.run_in_executor(None, _blocking_download_audio, url, out_template),
+        timeout=DOWNLOAD_TIMEOUT,
+    )
+    file_path = Path(filename_str)
+
+    if not file_path.exists():
+        candidates = list(DOWNLOAD_DIR.glob(f"{uid}.*"))
+        if candidates:
+            file_path = candidates[0]
+        else:
+            raise FileNotFoundError("Yuklab olingan audio fayl diskda topilmadi")
+
+    return file_path, info
+
+
+def build_lyrics_search_url(info: dict) -> str | None:
+    """Video sarlavhasi/ijrochisidan Genius qidiruv havolasini quradi (matnni o'zi ko'chirmaydi)."""
+    title = (info.get("track") or info.get("title") or "").strip()
+    artist = (info.get("artist") or info.get("uploader") or "").strip()
+    if not title:
+        return None
+    query = f"{artist} {title}".strip()
+    return "https://genius.com/search?" + urllib.parse.urlencode({"q": query})
+
+
 # ---------------------------------------------------------------------------
 # Handlerlar
 # ---------------------------------------------------------------------------
@@ -127,7 +203,7 @@ async def cmd_start(message: Message):
     await message.answer(
         "Salom! 👋\n\n"
         "Menga <b>Instagram, YouTube, TikTok, Snapchat</b> yoki <b>Pinterest</b> "
-        "havolasini yuboring — video yoki rasmni yuklab beraman.\n\n"
+        "havolasini yuboring — video, rasm yoki qo'shiqni (MP3) yuklab beraman.\n\n"
         "Shunchaki linkni tashlang, qolganini o'zim bajaraman 🚀\n"
         "Buyruqlar: /help"
     )
@@ -142,8 +218,11 @@ async def cmd_help(message: Message):
         "• TikTok\n"
         "• Snapchat — ochiq (public) spotlight havolalar\n"
         "• Pinterest — pin'lar\n\n"
+        "🎬 Video yoki 🎵 faqat audio (MP3) tarzida yuklab olishingiz mumkin.\n\n"
         "⚠️ Fayl hajmi 50MB dan katta bo'lsa, Telegram bot API orqali yuborib bo'lmaydi.\n"
-        "⚠️ Maxfiy (private) akkauntlar/postlar yuklanmaydi."
+        "⚠️ Maxfiy (private) akkauntlar/postlar yuklanmaydi.\n"
+        "⚠️ Qo'shiq matnini (lyrics) botimiz ko'chirib bermaydi — mualliflik huquqi sababli "
+        "faqat qidiruv havolasini beradi."
     )
 
 
@@ -156,19 +235,64 @@ async def handle_message(message: Message):
         await message.answer("Iltimos, to'g'ri havola (link) yuboring 🔗")
         return
 
+    _cleanup_pending()
     platform = detect_platform(url) or "Noma'lum platforma"
-    status_msg = await message.answer(f"⏳ {platform} dan yuklanmoqda...")
+
+    short_id = uuid.uuid4().hex[:12]
+    pending_urls[short_id] = (url, time.time())
+
+    keyboard = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(text="🎬 Video", callback_data=f"dl:video:{short_id}"),
+                InlineKeyboardButton(text="🎵 Audio (MP3)", callback_data=f"dl:audio:{short_id}"),
+            ]
+        ]
+    )
+    await message.answer(
+        f"📥 {platform} havolasi aniqlandi. Nima tarzda yuklab beray?",
+        reply_markup=keyboard,
+    )
+
+
+@dp.callback_query(F.data.startswith("dl:"))
+async def handle_download_choice(callback: CallbackQuery):
+    await callback.answer()  # Telegram'dagi "yuklanmoqda" spinnerini yopish
+
+    parts = callback.data.split(":", 2)
+    if len(parts) != 3:
+        await callback.message.edit_text("❌ Noto'g'ri so'rov.")
+        return
+
+    _, mode, short_id = parts
+    entry = pending_urls.pop(short_id, None)
+
+    if entry is None:
+        await callback.message.edit_text(
+            "⌛ Havola muddati tugagan, iltimos linkni qaytadan yuboring."
+        )
+        return
+
+    url, _ = entry
+    platform = detect_platform(url) or "Noma'lum platforma"
+    await callback.message.edit_text(f"⏳ {platform} dan yuklanmoqda...")
 
     file_path: Path | None = None
     try:
         async with download_semaphore:
             start = time.monotonic()
-            file_path = await download_media(url)
+
+            if mode == "audio":
+                file_path, info = await download_audio(url)
+            else:
+                file_path = await download_video(url)
+                info = {}
+
             elapsed = time.monotonic() - start
 
         size = file_path.stat().st_size
         if size > MAX_FILE_SIZE:
-            await status_msg.edit_text(
+            await callback.message.edit_text(
                 "⚠️ Fayl hajmi 50MB dan katta, Telegram bot API orqali yuborib bo'lmadi."
             )
             return
@@ -177,25 +301,46 @@ async def handle_message(message: Message):
         ext = file_path.suffix.lower()
         caption = f"✅ {platform} | {elapsed:.1f}s"
 
-        if ext in (".jpg", ".jpeg", ".png", ".webp"):
-            await message.answer_photo(input_file, caption=caption)
-        elif ext in (".mp4", ".mov", ".webm", ".mkv"):
-            await message.answer_video(input_file, caption=caption)
-        else:
-            await message.answer_document(input_file, caption=caption)
+        if mode == "audio":
+            title = info.get("track") or info.get("title") or "Noma'lum"
+            artist = info.get("artist") or info.get("uploader") or ""
+            caption = f"🎵 {artist} — {title}\n{caption}"
 
-        await status_msg.delete()
+            await callback.message.answer_audio(
+                input_file, caption=caption, title=title, performer=artist or None
+            )
+
+            lyrics_url = build_lyrics_search_url(info)
+            if lyrics_url:
+                lyrics_kb = InlineKeyboardMarkup(
+                    inline_keyboard=[
+                        [InlineKeyboardButton(text="🔍 Qo'shiq matnini qidirish", url=lyrics_url)]
+                    ]
+                )
+                await callback.message.answer(
+                    "Qo'shiq matnini (lyrics) ko'rish uchun:",
+                    reply_markup=lyrics_kb,
+                )
+
+        elif ext in (".jpg", ".jpeg", ".png", ".webp"):
+            await callback.message.answer_photo(input_file, caption=caption)
+        elif ext in (".mp4", ".mov", ".webm", ".mkv"):
+            await callback.message.answer_video(input_file, caption=caption)
+        else:
+            await callback.message.answer_document(input_file, caption=caption)
+
+        await callback.message.delete()
 
     except asyncio.TimeoutError:
-        await status_msg.edit_text("⌛ Yuklash juda uzoq davom etdi, qayta urinib ko'ring.")
+        await callback.message.edit_text("⌛ Yuklash juda uzoq davom etdi, qayta urinib ko'ring.")
     except yt_dlp.utils.DownloadError as e:
         logger.warning("Download error: %s", e)
-        await status_msg.edit_text(
+        await callback.message.edit_text(
             "❌ Yuklab bo'lmadi. Havola noto'g'ri, kontent o'chirilgan yoki maxfiy bo'lishi mumkin."
         )
     except Exception as e:
         logger.exception("Kutilmagan xatolik")
-        await status_msg.edit_text(f"❌ Xatolik yuz berdi: {e}")
+        await callback.message.edit_text(f"❌ Xatolik yuz berdi: {e}")
     finally:
         if file_path and file_path.exists():
             try:
