@@ -29,6 +29,7 @@ from aiogram.types import (
     Message,
 )
 from dotenv import load_dotenv
+import imageio_ffmpeg
 import yt_dlp
 
 # ---------------------------------------------------------------------------
@@ -42,6 +43,10 @@ if not BOT_TOKEN:
 
 DOWNLOAD_DIR = Path(__file__).parent / "downloads"
 DOWNLOAD_DIR.mkdir(exist_ok=True)
+
+# imageio-ffmpeg o'zi bilan ffmpeg binary faylini olib keladi — shu sababli
+# serverda ffmpeg alohida o'rnatilishiga hojat qolmaydi
+FFMPEG_PATH = imageio_ffmpeg.get_ffmpeg_exe()
 
 MAX_FILE_SIZE = 50 * 1024 * 1024        # Telegram Bot API limiti ~50MB
 MAX_CONCURRENT_DOWNLOADS = 3             # bir vaqtda nechta yuklash borsin (tezlik/barqarorlik balansi)
@@ -109,6 +114,7 @@ def _blocking_download_video(url: str, out_template: str) -> str:
         "merge_output_format": "mp4",
         "retries": 3,
         "socket_timeout": 30,
+        "ffmpeg_location": FFMPEG_PATH,
         # Agar login talab qiladigan (private) postlar bo'lsa, cookies fayl qo'shish mumkin:
         # "cookiefile": "cookies.txt",
     }
@@ -127,6 +133,7 @@ def _blocking_download_audio(url: str, out_template: str) -> tuple[str, dict]:
         "no_warnings": True,
         "retries": 3,
         "socket_timeout": 30,
+        "ffmpeg_location": FFMPEG_PATH,
         "postprocessors": [
             {
                 "key": "FFmpegExtractAudio",
